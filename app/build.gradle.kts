@@ -23,6 +23,7 @@ kotlin {
             dependencies {
                 implementation(compose.desktop.currentOs)
                 implementation("org.xerial:sqlite-jdbc:3.50.3.0")
+                implementation("com.fasterxml.jackson.core:jackson-core:2.19.2")
             }
         }
         named("desktopTest") { dependencies { implementation(kotlin("test-junit5")); implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2") } }

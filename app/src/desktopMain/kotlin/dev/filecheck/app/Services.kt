@@ -1,10 +1,12 @@
 package dev.filecheck.app
 
+import com.fasterxml.jackson.core.JsonFactory
+import com.fasterxml.jackson.core.JsonToken
 import dev.filecheck.core.*
 import dev.filecheck.persistence.SqliteSnapshotRepository
+import dev.filecheck.provider.FlowSnapshot
 import kotlinx.coroutines.flow.flow
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
+import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.UUID
@@ -16,8 +18,58 @@ class ResumeScan(private val repository: SqliteSnapshotRepository) { fun complet
 class CompareSnapshots(private val comparator: MultisetComparator = MultisetComparator()) { suspend operator fun invoke(reference: FileCollectionSnapshot, candidate: FileCollectionSnapshot, policy: ComparisonPolicy) = comparator.compare(reference,candidate,policy) }
 class LoadVerificationResult { operator fun invoke(result: ComparisonResult) = result }
 
-@Serializable data class ManifestFile(val id:String,val collectionId:String,val sourceCollectionId:String,val path:String?,val filename:String,val size:Long,val algorithm:String,val digestHex:String)
-@Serializable data class SnapshotManifest(val schemaVersion:Int=1,val snapshotId:String,val collectionId:String,val createdAt:Long,val hashAlgorithm:String,val entryCount:Long,val totalSize:Long,val files:List<ManifestFile>)
-class ExportManifest(private val json: Json = Json { prettyPrint=true }) { suspend operator fun invoke(snapshot: FileCollectionSnapshot, path:Path) { val files=mutableListOf<ManifestFile>();snapshot.entries().collect { e->e.fingerprint?.let { f->files += ManifestFile(e.id,e.collectionId,e.sourceCollectionId,e.relativePath,e.fileName,e.size,f.digest.algorithm.name,f.digest.value.joinToString(""){it.toString(16).padStart(2,'0')}) } };val m=snapshot.metadata;Files.writeString(path,json.encodeToString(SnapshotManifest(1,m.id,m.collectionId,m.createdAtEpochMillis,"SHA256",files.size.toLong(),files.sumOf{it.size},files))) } }
-class ImportManifest(private val json:Json=Json { ignoreUnknownKeys=true }) { operator fun invoke(path:Path):FileCollectionSnapshot { val m=json.decodeFromString<SnapshotManifest>(Files.readString(path));val metadata=FileCollectionSnapshotMetadata(m.snapshotId,m.collectionId,m.createdAt,ScanStatus.COMPLETE,m.entryCount,m.totalSize);return dev.filecheck.provider.FlowSnapshot(metadata){flow { m.files.forEach { f->emit(FileEntry(f.id,f.collectionId,f.path,f.filename,f.size,FileFingerprint(f.size,Digest(DigestAlgorithm.valueOf(f.algorithm),f.digestHex.chunked(2).map{it.toInt(16).toByte()}.toByteArray())),FileEntryState.COMPLETE,sourceCollectionId=f.sourceCollectionId)) } }} } }
-class ExportReport { operator fun invoke(result:ComparisonResult,path:Path) { Files.writeString(path,buildString { appendLine("status,matched,missing,extra,countMismatch,readError,hashError");result.summary.run { appendLine("${result.status},$matchedCount,$missingCount,$extraCount,$countMismatchCount,$unreadableCount,$hashErrorCount") };appendLine("detailStatus,identity,referenceCount,candidateCount,message");result.details.forEach { appendLine("${it.status},\"${it.identity.orEmpty()}\",${it.referenceCount},${it.candidateCount},\"${it.message.orEmpty()}\"") } }) } }
+class ExportManifest(private val factory: JsonFactory = JsonFactory()) {
+    suspend operator fun invoke(snapshot: FileCollectionSnapshot, path: Path) {
+        Files.newOutputStream(path).buffered().use { output -> factory.createGenerator(output).use { json ->
+            val m = snapshot.metadata
+            json.writeStartObject(); json.writeNumberField("schemaVersion", 1); json.writeStringField("snapshotId", m.id)
+            json.writeStringField("collectionId", m.collectionId); json.writeNumberField("createdAt", m.createdAtEpochMillis)
+            json.writeStringField("hashAlgorithm", "SHA256"); json.writeNumberField("entryCount", m.entryCount); json.writeNumberField("totalSize", m.totalSize)
+            json.writeArrayFieldStart("files")
+            snapshot.entries().collect { e -> e.fingerprint?.let { f ->
+                json.writeStartObject(); json.writeStringField("id", e.id); json.writeStringField("collectionId", e.collectionId)
+                json.writeStringField("sourceCollectionId", e.sourceCollectionId); if (e.relativePath == null) json.writeNullField("path") else json.writeStringField("path", e.relativePath)
+                json.writeStringField("filename", e.fileName); json.writeNumberField("size", e.size); json.writeStringField("algorithm", f.digest.algorithm.name)
+                json.writeStringField("digestHex", f.digest.value.joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }); json.writeEndObject()
+            } }
+            json.writeEndArray(); json.writeEndObject()
+        } }
+    }
+}
+
+class ImportManifest(private val factory: JsonFactory = JsonFactory()) {
+    operator fun invoke(path: Path): FileCollectionSnapshot {
+        val metadata = runBlocking { parse(path, null) }
+        return FlowSnapshot(metadata) { flow { parse(path) { emit(it) } } }
+    }
+
+    private suspend fun parse(path: Path, consume: (suspend (FileEntry) -> Unit)?): FileCollectionSnapshotMetadata {
+        val header = mutableMapOf<String, String>()
+        Files.newInputStream(path).buffered().use { input -> factory.createParser(input).use { parser ->
+            require(parser.nextToken() == JsonToken.START_OBJECT) { "Manifest must be a JSON object" }
+            while (parser.nextToken() != JsonToken.END_OBJECT) {
+                val field = parser.currentName; parser.nextToken()
+                if (field == "files") {
+                    require(parser.currentToken == JsonToken.START_ARRAY) { "files must be an array" }
+                    while (parser.nextToken() != JsonToken.END_ARRAY) {
+                        val values = mutableMapOf<String, String?>()
+                        require(parser.currentToken == JsonToken.START_OBJECT) { "file must be an object" }
+                        while (parser.nextToken() != JsonToken.END_OBJECT) { val name = parser.currentName; parser.nextToken(); values[name] = if (parser.currentToken == JsonToken.VALUE_NULL) null else parser.valueAsString }
+                        if (consume != null) consume(toEntry(values))
+                    }
+                } else if (parser.currentToken.isScalarValue) header[field] = parser.valueAsString else parser.skipChildren()
+            }
+        } }
+        require(header["schemaVersion"] == "1") { "Unsupported manifest schema ${header["schemaVersion"]}" }
+        return FileCollectionSnapshotMetadata(header.required("snapshotId"), header.required("collectionId"), header.required("createdAt").toLong(), ScanStatus.COMPLETE, header.required("entryCount").toLong(), header.required("totalSize").toLong())
+    }
+
+    private fun toEntry(v: Map<String, String?>): FileEntry {
+        val hex = v.required("digestHex"); require(hex.length % 2 == 0 && hex.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }) { "Invalid digest hexadecimal" }
+        val size = v.required("size").toLong(); val digest = ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        return FileEntry(v.required("id"), v.required("collectionId"), v["path"], v.required("filename"), size, FileFingerprint(size, Digest(DigestAlgorithm.valueOf(v.required("algorithm")), digest)), FileEntryState.COMPLETE, sourceCollectionId = v.required("sourceCollectionId"))
+    }
+    private fun Map<String, String?>.required(key: String) = requireNotNull(this[key]) { "Missing manifest field $key" }
+}
+
+class ExportReport { operator fun invoke(result: ComparisonResult,path:Path) { Files.writeString(path,buildString { appendLine("status,matched,missing,extra,countMismatch,readError,hashError");result.summary.run { appendLine("${result.status},$matchedCount,$missingCount,$extraCount,$countMismatchCount,$unreadableCount,$hashErrorCount") };appendLine("detailStatus,identity,referenceCount,candidateCount,message");result.details.forEach { appendLine("${it.status},\"${it.identity.orEmpty()}\",${it.referenceCount},${it.candidateCount},\"${it.message.orEmpty()}\"") } }) } }
