@@ -45,23 +45,36 @@ class ImportManifest(private val factory: JsonFactory = JsonFactory()) {
 
     private suspend fun parse(path: Path, consume: (suspend (FileEntry) -> Unit)?): FileCollectionSnapshotMetadata {
         val header = mutableMapOf<String, String>()
+        var filesSeen = false
+        var parsedEntryCount = 0L
+        var parsedTotalSize = 0L
         Files.newInputStream(path).buffered().use { input -> factory.createParser(input).use { parser ->
             require(parser.nextToken() == JsonToken.START_OBJECT) { "Manifest must be a JSON object" }
             while (parser.nextToken() != JsonToken.END_OBJECT) {
                 val field = parser.currentName; parser.nextToken()
                 if (field == "files") {
+                    require(!filesSeen) { "Manifest contains more than one files array" }
+                    filesSeen = true
                     require(parser.currentToken == JsonToken.START_ARRAY) { "files must be an array" }
                     while (parser.nextToken() != JsonToken.END_ARRAY) {
                         val values = mutableMapOf<String, String?>()
                         require(parser.currentToken == JsonToken.START_OBJECT) { "file must be an object" }
                         while (parser.nextToken() != JsonToken.END_OBJECT) { val name = parser.currentName; parser.nextToken(); values[name] = if (parser.currentToken == JsonToken.VALUE_NULL) null else parser.valueAsString }
-                        if (consume != null) consume(toEntry(values))
+                        val entry = toEntry(values)
+                        parsedEntryCount = Math.addExact(parsedEntryCount, 1L)
+                        parsedTotalSize = Math.addExact(parsedTotalSize, entry.size)
+                        if (consume != null) consume(entry)
                     }
                 } else if (parser.currentToken.isScalarValue) header[field] = parser.valueAsString else parser.skipChildren()
             }
         } }
         require(header["schemaVersion"] == "1") { "Unsupported manifest schema ${header["schemaVersion"]}" }
-        return FileCollectionSnapshotMetadata(header.required("snapshotId"), header.required("collectionId"), header.required("createdAt").toLong(), ScanStatus.COMPLETE, header.required("entryCount").toLong(), header.required("totalSize").toLong())
+        require(filesSeen) { "Missing manifest field files" }
+        val declaredEntryCount = header.required("entryCount").toLong()
+        val declaredTotalSize = header.required("totalSize").toLong()
+        require(parsedEntryCount == declaredEntryCount) { "Manifest entryCount is $declaredEntryCount but files contains $parsedEntryCount entries" }
+        require(parsedTotalSize == declaredTotalSize) { "Manifest totalSize is $declaredTotalSize but files total $parsedTotalSize bytes" }
+        return FileCollectionSnapshotMetadata(header.required("snapshotId"), header.required("collectionId"), header.required("createdAt").toLong(), ScanStatus.COMPLETE, declaredEntryCount, declaredTotalSize)
     }
 
     private fun toEntry(v: Map<String, String?>): FileEntry {

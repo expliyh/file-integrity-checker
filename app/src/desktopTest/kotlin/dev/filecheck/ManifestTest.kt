@@ -11,6 +11,7 @@ import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 
 class ManifestTest {
     @Test fun unsignedDigestRoundTripsThroughStreamingManifest() = runTest {
@@ -22,5 +23,23 @@ class ManifestTest {
         val loaded = ImportManifest()(path).entries().toList().single()
         assertContentEquals(digest, loaded.fingerprint!!.digest.value)
         assertEquals("80ff01", Files.readString(path).substringAfter("\"digestHex\":\"").substringBefore('"'))
+    }
+
+    @Test fun rejectsManifestWhenDeclaredCountDoesNotMatchFiles() {
+        val path = Files.createTempFile("manifest-count", ".json")
+        Files.writeString(path, """{"schemaVersion":1,"snapshotId":"s","collectionId":"c","createdAt":1,"entryCount":1,"totalSize":0,"files":[]}""")
+        assertFailsWith<IllegalArgumentException> { ImportManifest()(path) }
+    }
+
+    @Test fun rejectsManifestWhenDeclaredSizeDoesNotMatchFiles() {
+        val path = Files.createTempFile("manifest-size", ".json")
+        Files.writeString(path, """{"schemaVersion":1,"snapshotId":"s","collectionId":"c","createdAt":1,"entryCount":1,"totalSize":4,"files":[{"id":"e","collectionId":"c","sourceCollectionId":"c","path":"a","filename":"a","size":3,"algorithm":"SHA256","digestHex":"01"}]}""")
+        assertFailsWith<IllegalArgumentException> { ImportManifest()(path) }
+    }
+
+    @Test fun rejectsManifestWithoutFilesArray() {
+        val path = Files.createTempFile("manifest-files", ".json")
+        Files.writeString(path, """{"schemaVersion":1,"snapshotId":"s","collectionId":"c","createdAt":1,"entryCount":0,"totalSize":0}""")
+        assertFailsWith<IllegalArgumentException> { ImportManifest()(path) }
     }
 }

@@ -11,8 +11,32 @@ class SqliteSnapshotRepository(databaseUrl: String) : AutoCloseable {
     private val db: Connection = DriverManager.getConnection(databaseUrl)
     init { migrate() }
 
-    private fun migrate() = db.createStatement().use { s ->
-        s.executeUpdate("CREATE TABLE IF NOT EXISTS schema_version(version INTEGER PRIMARY KEY)")
+    private fun migrate() {
+        db.autoCommit = false
+        try {
+            db.createStatement().use { s ->
+                s.executeUpdate("CREATE TABLE IF NOT EXISTS schema_version(version INTEGER PRIMARY KEY)")
+                val version = s.executeQuery("SELECT COALESCE(MAX(version), 0) FROM schema_version").use { it.next(); it.getInt(1) }
+                require(version in 0..3) { "Unsupported database schema $version" }
+
+                when (version) {
+                    1 -> migrateVersion1(s)
+                    2 -> migrateVersion2(s)
+                }
+                createCurrentSchema(s)
+                s.executeUpdate("DELETE FROM schema_version")
+                s.executeUpdate("INSERT INTO schema_version VALUES(3)")
+            }
+            db.commit()
+        } catch (e: Exception) {
+            db.rollback()
+            throw e
+        } finally {
+            db.autoCommit = true
+        }
+    }
+
+    private fun createCurrentSchema(s: java.sql.Statement) {
         s.executeUpdate("CREATE TABLE IF NOT EXISTS verification_session(id TEXT PRIMARY KEY, reference_collection_id TEXT, candidate_collection_id TEXT, status TEXT, created_at INTEGER)")
         s.executeUpdate("CREATE TABLE IF NOT EXISTS collection_definition(id TEXT PRIMARY KEY, kind TEXT NOT NULL, display_name TEXT NOT NULL, config_json TEXT NOT NULL)")
         s.executeUpdate("CREATE TABLE IF NOT EXISTS collection_snapshot(id TEXT PRIMARY KEY, collection_id TEXT NOT NULL, created_at INTEGER NOT NULL, status TEXT NOT NULL, entry_count INTEGER, total_size INTEGER)")
@@ -22,23 +46,31 @@ class SqliteSnapshotRepository(databaseUrl: String) : AutoCloseable {
         s.executeUpdate("CREATE TABLE IF NOT EXISTS scan_progress(snapshot_id TEXT PRIMARY KEY, status TEXT, completed_files INTEGER, read_bytes INTEGER, updated_at INTEGER)")
         s.executeUpdate("CREATE TABLE IF NOT EXISTS comparison_run(id TEXT PRIMARY KEY, reference_snapshot_id TEXT, candidate_snapshot_id TEXT, policy TEXT, status TEXT, created_at INTEGER)")
         s.executeUpdate("CREATE TABLE IF NOT EXISTS comparison_result(run_id TEXT, identity TEXT, status TEXT, reference_count INTEGER, candidate_count INTEGER)")
-        val fingerprintHasSource = s.executeQuery("PRAGMA table_info(file_fingerprint)").use { columns ->
-            generateSequence { if (columns.next()) columns.getString("name") else null }.any { it == "source_collection_id" }
-        }
-        if (!fingerprintHasSource) {
-            s.executeUpdate("ALTER TABLE file_entry RENAME TO file_entry_v2")
-            s.executeUpdate("ALTER TABLE file_fingerprint RENAME TO file_fingerprint_v2")
-            s.executeUpdate("CREATE TABLE file_entry(snapshot_id TEXT NOT NULL, id TEXT NOT NULL, collection_id TEXT NOT NULL, source_collection_id TEXT NOT NULL, path TEXT, filename TEXT NOT NULL, size INTEGER NOT NULL, state TEXT NOT NULL, error_kind TEXT, error_message TEXT, PRIMARY KEY(snapshot_id,source_collection_id,id))")
-            s.executeUpdate("CREATE TABLE file_fingerprint(snapshot_id TEXT NOT NULL, source_collection_id TEXT NOT NULL, entry_id TEXT NOT NULL, algorithm TEXT NOT NULL, digest BLOB NOT NULL, size INTEGER NOT NULL, PRIMARY KEY(snapshot_id,source_collection_id,entry_id), FOREIGN KEY(snapshot_id,source_collection_id,entry_id) REFERENCES file_entry(snapshot_id,source_collection_id,id))")
-            s.executeUpdate("INSERT INTO file_entry SELECT * FROM file_entry_v2")
-            s.executeUpdate("INSERT INTO file_fingerprint SELECT f.snapshot_id,e.source_collection_id,f.entry_id,f.algorithm,f.digest,f.size FROM file_fingerprint_v2 f JOIN file_entry_v2 e ON e.snapshot_id=f.snapshot_id AND e.id=f.entry_id")
-            s.executeUpdate("DROP TABLE file_fingerprint_v2")
-            s.executeUpdate("DROP TABLE file_entry_v2")
-        }
         s.executeUpdate("CREATE INDEX IF NOT EXISTS idx_entry_snapshot ON file_entry(snapshot_id)")
         s.executeUpdate("CREATE INDEX IF NOT EXISTS idx_entry_identity ON file_entry(snapshot_id,size,filename,path,source_collection_id)")
         s.executeUpdate("CREATE INDEX IF NOT EXISTS idx_fingerprint_group ON file_fingerprint(size,algorithm,digest)")
-        s.executeUpdate("INSERT OR IGNORE INTO schema_version VALUES(3)")
+    }
+
+    /** Schema 1 fingerprints only carried the globally unique entry id. */
+    private fun migrateVersion1(s: java.sql.Statement) {
+        s.executeUpdate("ALTER TABLE file_entry RENAME TO file_entry_legacy")
+        s.executeUpdate("ALTER TABLE file_fingerprint RENAME TO file_fingerprint_legacy")
+        createCurrentSchema(s)
+        s.executeUpdate("INSERT INTO file_entry(snapshot_id,id,collection_id,source_collection_id,path,filename,size,state,error_kind,error_message) SELECT snapshot_id,id,collection_id,source_collection_id,path,filename,size,state,error_kind,error_message FROM file_entry_legacy")
+        s.executeUpdate("INSERT INTO file_fingerprint(snapshot_id,source_collection_id,entry_id,algorithm,digest,size) SELECT e.snapshot_id,e.source_collection_id,f.entry_id,f.algorithm,f.digest,f.size FROM file_fingerprint_legacy f JOIN file_entry_legacy e ON e.id=f.entry_id")
+        s.executeUpdate("DROP TABLE file_fingerprint_legacy")
+        s.executeUpdate("DROP TABLE file_entry_legacy")
+    }
+
+    /** Schema 2 scoped ids by snapshot but did not yet distinguish composite sources. */
+    private fun migrateVersion2(s: java.sql.Statement) {
+        s.executeUpdate("ALTER TABLE file_entry RENAME TO file_entry_legacy")
+        s.executeUpdate("ALTER TABLE file_fingerprint RENAME TO file_fingerprint_legacy")
+        createCurrentSchema(s)
+        s.executeUpdate("INSERT INTO file_entry SELECT * FROM file_entry_legacy")
+        s.executeUpdate("INSERT INTO file_fingerprint(snapshot_id,source_collection_id,entry_id,algorithm,digest,size) SELECT f.snapshot_id,e.source_collection_id,f.entry_id,f.algorithm,f.digest,f.size FROM file_fingerprint_legacy f JOIN file_entry_legacy e ON e.snapshot_id=f.snapshot_id AND e.id=f.entry_id")
+        s.executeUpdate("DROP TABLE file_fingerprint_legacy")
+        s.executeUpdate("DROP TABLE file_entry_legacy")
     }
 
     suspend fun save(snapshot: FileCollectionSnapshot) {

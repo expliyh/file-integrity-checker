@@ -43,6 +43,9 @@ class DirectoryCollection(
     override val displayName: String,
     private val root: Path,
     private val fingerprints: FingerprintStrategy = Sha256FingerprintStrategy(),
+    private val attributeReader: (Path) -> BasicFileAttributes = { path ->
+        Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+    },
 ) : FileCollection {
     override suspend fun scan(options: ScanOptions, onProgress: suspend (ScanProgress) -> Unit): FileCollectionSnapshot {
         require(root.isDirectory()) { "Not a directory: $root" }
@@ -54,14 +57,20 @@ class DirectoryCollection(
         DataOutputStream(Files.newOutputStream(spool).buffered()).use { output ->
             withContext(Dispatchers.IO) {
                 Files.walk(root).use { paths ->
-                    val iterator = paths.filter(Files::isRegularFile).iterator()
+                    val iterator = paths.iterator()
                     while (iterator.hasNext()) {
-                        val path = iterator.next(); discovered++
+                        val path = iterator.next()
                         val relative = root.relativize(path).invariantSeparatorsPathString
-                        val before = runCatching { attributes(path) }.getOrNull()
+                        val attributeResult = runCatching { attributes(path) }
+                        val before = attributeResult.getOrNull()
+                        if (before != null && !before.isRegularFile) continue
+                        discovered++
                         if (before != null) totalBytes += before.size()
                         val entry = if (before == null) {
-                            errorEntry(path, relative, FileErrorKind.PERMISSION_DENIED, "Cannot read metadata")
+                            val failure = attributeResult.exceptionOrNull()
+                            val kind = if (failure is java.nio.file.NoSuchFileException) FileErrorKind.DELETED_DURING_SCAN else FileErrorKind.PERMISSION_DENIED
+                            val state = if (failure is java.nio.file.NoSuchFileException) FileEntryState.DELETED else FileEntryState.READ_ERROR
+                            errorEntry(path, relative, kind, failure?.message ?: "Cannot read metadata", state)
                         } else try {
                             val fingerprint = fingerprints.fingerprint(JvmReadableFile(path, before.size()))
                             val after = attributes(path)
@@ -85,7 +94,7 @@ class DirectoryCollection(
         return FlowSnapshot(metadata) { flow { DataInputStream(Files.newInputStream(spool).buffered()).use { input -> while (true) { val entry = try { readEntry(input) } catch (_: EOFException) { break }; emit(entry) } } } }
     }
 
-    private fun attributes(path: Path) = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+    private fun attributes(path: Path) = attributeReader(path)
     private fun sameFileVersion(a: BasicFileAttributes, b: BasicFileAttributes) = a.size() == b.size() && a.lastModifiedTime() == b.lastModifiedTime() && a.fileKey() == b.fileKey()
     private fun errorEntry(path: Path, relative: String, kind: FileErrorKind, message: String, state: FileEntryState = FileEntryState.READ_ERROR) =
         FileEntry(UUID.randomUUID().toString(), id, relative, path.name, runCatching { path.fileSize() }.getOrDefault(0), null, state, FileReadError(kind, message))
