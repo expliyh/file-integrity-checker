@@ -16,6 +16,15 @@ class ComparisonTest {
     @Test fun differentTreesAndRenameMatchByContent()=runTest { val a=snapshot("a",listOf(entry("A/file1","one"),entry("B/file2","two")));val b=snapshot("b",listOf(entry("X/renamed","one"),entry("Y/Z/file2","two")));assertEquals(VerificationStatus.MATCH,MultisetComparator().compare(a,b).status);assertEquals(VerificationStatus.MISMATCH,MultisetComparator().compare(a,b,ComparisonPolicy(IdentityPolicy.CONTENT_AND_FILENAME)).status) }
     @Test fun duplicateIsMultisetAndExtraReported()=runTest { val a=snapshot("a",listOf(entry("a","same"),entry("b","same")));val b=snapshot("b",listOf(entry("x","same"),entry("extra","other")));val result=MultisetComparator().compare(a,b);assertEquals(1,result.summary.missingCount);assertEquals(1,result.summary.extraCount);assertEquals(2,result.summary.countMismatchCount) }
     @Test fun unreadableIsIndeterminate()=runTest { val result=MultisetComparator().compare(snapshot("a",listOf(entry("a","same"))),snapshot("b",listOf(entry("b","",state=FileEntryState.READ_ERROR))));assertEquals(VerificationStatus.INDETERMINATE,result.status);assertEquals(1,result.summary.unreadableCount) }
+    @Test fun completeEntryWithoutFingerprintIsIndeterminate()=runTest {
+        val invalidEntry = FileEntry("invalid", "c", "missing-hash", "missing-hash", 1, null, FileEntryState.COMPLETE)
+
+        val result = MultisetComparator().compare(snapshot("a", listOf(invalidEntry)), snapshot("b", emptyList()))
+
+        assertEquals(VerificationStatus.INDETERMINATE, result.status)
+        assertEquals(1, result.summary.hashErrorCount)
+        assertEquals(ComparisonEntryStatus.HASH_ERROR, result.details.single().status)
+    }
     @Test fun incompleteAndUnhashedSnapshotsAreIndeterminate()=runTest {
         assertEquals(VerificationStatus.INDETERMINATE, MultisetComparator().compare(snapshot("a", emptyList(), ScanStatus.CANCELLED), snapshot("b", emptyList())).status)
         val metadataOnly = snapshot("a", listOf(entry("a", "", state = FileEntryState.METADATA)))

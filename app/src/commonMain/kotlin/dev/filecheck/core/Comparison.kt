@@ -28,7 +28,23 @@ class MultisetComparator {
                 FileEntryState.READ_ERROR, FileEntryState.CHANGED, FileEntryState.DELETED -> errors += ComparisonDetail(ComparisonEntryStatus.READ_ERROR, null, message = entry.error?.message ?: entry.state.name, candidateLocations = if (candidateSide) listOfNotNull(entry.relativePath) else emptyList())
                 FileEntryState.HASH_ERROR -> errors += ComparisonDetail(ComparisonEntryStatus.HASH_ERROR, null, message = entry.error?.message)
                 FileEntryState.METADATA, FileEntryState.SKIPPED -> errors += ComparisonDetail(ComparisonEntryStatus.SKIPPED, null, message = entry.error?.message ?: entry.state.name, candidateLocations = if (candidateSide) listOfNotNull(entry.relativePath) else emptyList())
-                FileEntryState.COMPLETE -> entry.identity(policy.identityPolicy)?.let { key -> target.getOrPut(key) { Bucket() }.apply { count++; entry.relativePath?.let { if (paths.size < 20) paths += it }; sources += entry.sourceCollectionId } }
+                FileEntryState.COMPLETE -> {
+                    val key = entry.identity(policy.identityPolicy)
+                    if (key == null) {
+                        errors += ComparisonDetail(
+                            status = ComparisonEntryStatus.HASH_ERROR,
+                            identity = null,
+                            message = "Complete entry has no fingerprint",
+                            candidateLocations = if (candidateSide) listOfNotNull(entry.relativePath) else emptyList(),
+                        )
+                    } else {
+                        target.getOrPut(key) { Bucket() }.apply {
+                            count++
+                            entry.relativePath?.let { if (paths.size < 20) paths += it }
+                            sources += entry.sourceCollectionId
+                        }
+                    }
+                }
             }
         }
         consume(reference, left, false); consume(candidate, right, true)
